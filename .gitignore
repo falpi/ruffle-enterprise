@@ -23,3 +23,6 @@ RECOVER_*.fla
 # Optional contributor-local agent instructions and configuration
 /.agents/
 /AGENTS.md
+
+# Vendored crates for the wasm64 build (see web/packages/core/tools/vendor_wasm64.ts)
+/vendor/
