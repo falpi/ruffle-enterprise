@@ -709,7 +709,8 @@ impl E4XStoreReadOnly {
     /// `bytes` is the already-*decompressed* RESP with no leading codec flag
     /// (the one-shot caller inflates any deflate framing). Values are stored as
     /// their raw, unescaped text — no XML escape/unescape round-trip. Malformed
-    /// or truncated input stops the build tolerantly, mirroring `parse`.
+    /// or truncated input keeps the rows read so far but is reported through the
+    /// same `Body > Fault` (see [`RespStreamBuilder::finish`]).
     ///
     /// This one-shot entry point is just [`RespStreamBuilder`] fed the whole
     /// payload at once (`new_decompressed`), so a single RESP parser is shared
@@ -1065,7 +1066,8 @@ fn finish_store(b: Builder, roots: Vec<u32>) -> E4XStoreReadOnly {
 
 /// Append `<SOAP-ENV:Fault><faultcode>…</faultcode><faultstring>msg</faultstring>
 /// </Fault>` as the sibling of the (possibly partial) response root under Body,
-/// so the consumer's `body.*::Fault` check fires on a mid-stream fault.
+/// so the consumer's `body.*::Fault` check fires on a mid-stream fault. Without
+/// a response root (`NO_NODE`: the header never arrived) it is Body's only child.
 fn append_fault(
     b: &mut Builder,
     body_idx: u32,
@@ -1083,7 +1085,11 @@ fn append_fault(
     let fault_idx = b
         .nodes
         .push(elem_record(fault_name, soap_uri, soap_prefix, body_idx));
-    b.nodes.at_mut(root_idx).next_sibling = fault_idx;
+    if root_idx == NO_NODE {
+        b.nodes.at_mut(body_idx).set_first_child(fault_idx);
+    } else {
+        b.nodes.at_mut(root_idx).next_sibling = fault_idx;
+    }
 
     let fc_idx = b
         .nodes
@@ -1100,7 +1106,7 @@ fn append_fault(
 
 /// Minimal bounds-checked cursor over an RESP binary recordset, used by
 /// [`E4XStoreReadOnly::from_binary`]. Reads past the end return `None`, so a
-/// truncated stream stops the build tolerantly.
+/// truncated stream stops the build without panicking.
 struct RespCursor<'a> {
     data: &'a [u8],
     pos: usize,
@@ -1184,6 +1190,8 @@ pub struct RespStreamBuilder {
     header_done: bool,
     /// Whether a terminator/malformed marker was reached; further feeds no-op.
     finished: bool,
+    /// Whether the stream was closed by a regular terminator (END or fault).
+    terminated: bool,
     /// The arena under construction.
     b: Builder,
     /// Interned column-name refs, in record order.
@@ -1236,6 +1244,7 @@ impl RespStreamBuilder {
             buf: Vec::new(),
             header_done: false,
             finished: false,
+            terminated: false,
             b,
             col_refs: Vec::new(),
             soap_uri,
@@ -1271,14 +1280,25 @@ impl RespStreamBuilder {
         self.parse_records();
     }
 
-    /// Finalise: parse anything still buffered, then freeze the arena. Tolerant
-    /// of a truncated stream (mirrors the one-shot parser).
+    /// Finalise: parse anything still buffered, then freeze the arena. A stream
+    /// that never reached its terminator (truncated, corrupt or malformed) gets a
+    /// synthetic fault, so partial rows are never mistaken for a full recordset.
     pub fn finish(mut self) -> E4XStoreReadOnly {
         if !self.finished {
             if !self.header_done {
                 self.try_parse_header();
             }
             self.parse_records();
+        }
+        if !self.terminated {
+            append_fault(
+                &mut self.b,
+                self.body_idx,
+                self.root_idx,
+                self.soap_uri,
+                self.soap_prefix,
+                "RESP: incomplete or malformed stream (missing terminator)",
+            );
         }
         finish_store(self.b, vec![self.env_idx])
     }
@@ -1424,6 +1444,7 @@ impl RespStreamBuilder {
                 Scan::End { len } => {
                     pos += len;
                     self.finished = true;
+                    self.terminated = true;
                     break;
                 }
                 Scan::Fault { len, msg } => {
@@ -1437,6 +1458,7 @@ impl RespStreamBuilder {
                     );
                     pos += len;
                     self.finished = true;
+                    self.terminated = true;
                     break;
                 }
                 Scan::Malformed => {
@@ -1568,7 +1590,7 @@ enum Scan {
     End { len: usize },
     /// A fault terminator carrying `msg` (`len` bytes consumed).
     Fault { len: usize, msg: String },
-    /// An unexpected marker byte — stop tolerantly.
+    /// An unexpected marker byte — stop the build.
     Malformed,
 }
 
@@ -2354,5 +2376,104 @@ mod tests {
             Some(last.to_string().as_str())
         );
         assert!(store.node_chunks.len() >= 2);
+    }
+
+    /// RESP payload with one column and the rows "a", "b", without terminator.
+    fn resp_two_rows() -> Vec<u8> {
+        let mut data = b"RESP\x01\x04root\x00\x08Elemento\x01\x01C".to_vec();
+        data.extend_from_slice(b"\x01\x01\x01a\x01\x01\x01b");
+        data
+    }
+
+    /// (number of rows, message of the fault under Body, if any)
+    fn resp_outcome(store: &E4XStoreReadOnly) -> (usize, Option<String>) {
+        let body = store.child_named(store.root0(), "Body")[0];
+        let rows = store
+            .child_named(body, "root")
+            .first()
+            .map_or(0, |&root| store.child_named(root, "Elemento").len());
+        let fault = store.child_named(body, "Fault").first().map(|&fault| {
+            let msg = store.child_named(fault, "faultstring")[0];
+            store.str(store.node(msg).value_ref()).to_string()
+        });
+        (rows, fault)
+    }
+
+    fn resp_deflate(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc =
+            flate2::write::DeflateEncoder::new(vec![0x01], flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn resp_stream(raw: &[u8], chunk: usize) -> E4XStoreReadOnly {
+        let mut builder = RespStreamBuilder::new();
+        for part in raw.chunks(chunk) {
+            builder.feed(part);
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn resp_terminated_has_no_fault() {
+        let mut data = resp_two_rows();
+        data.push(0x00);
+        assert_eq!(
+            resp_outcome(&E4XStoreReadOnly::from_binary(&data)),
+            (2, None)
+        );
+        let wire = resp_deflate(&data);
+        for chunk in [1, 7, wire.len()] {
+            assert_eq!(resp_outcome(&resp_stream(&wire, chunk)), (2, None));
+        }
+        // An empty recordset (no columns, no rows) is a regular response.
+        let empty = b"RESP\x01\x04root\x00\x08Elemento\x00\x00";
+        assert_eq!(
+            resp_outcome(&E4XStoreReadOnly::from_binary(empty)),
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn resp_server_fault_is_kept() {
+        let mut data = resp_two_rows();
+        data.extend_from_slice(b"\xFF\x04boom");
+        let (rows, fault) = resp_outcome(&E4XStoreReadOnly::from_binary(&data));
+        assert_eq!((rows, fault.as_deref()), (2, Some("boom")));
+    }
+
+    #[test]
+    fn resp_without_terminator_is_a_fault() {
+        // Cut anywhere, inside the header, inside a row or between two rows.
+        let data = resp_two_rows();
+        for len in 0..=data.len() {
+            let (_, fault) = resp_outcome(&E4XStoreReadOnly::from_binary(&data[..len]));
+            assert!(fault.is_some(), "no fault when cut at {len}");
+        }
+        // Same on the compressed wire, whatever the cut.
+        let mut data = data;
+        data.push(0x00);
+        let wire = resp_deflate(&data);
+        for len in 0..wire.len() / 2 {
+            let (_, fault) = resp_outcome(&resp_stream(&wire[..len], 3));
+            assert!(fault.is_some(), "no fault when wire cut at {len}");
+        }
+    }
+
+    #[test]
+    fn resp_malformed_is_a_fault() {
+        let mut data = resp_two_rows();
+        data.push(0x07); // unknown record marker
+        assert!(
+            resp_outcome(&E4XStoreReadOnly::from_binary(&data))
+                .1
+                .is_some()
+        );
+        assert!(
+            resp_outcome(&E4XStoreReadOnly::from_binary(b"XXXX\x01"))
+                .1
+                .is_some()
+        );
     }
 }
