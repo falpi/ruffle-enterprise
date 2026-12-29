@@ -94,14 +94,14 @@
 
 <header class="doc">
     <h1>BitmapData Filter Expansion</h1>
-    <div class="sub">Why Flex tooltips lost their drop shadow, and the two-sided fix: a real <code>generateFilterRect</code> and an <code>applyFilter</code> that writes the expanded output.</div>
+    <div class="sub">Why Flex tooltips lose their drop shadow, and the fix: an <code>applyFilter</code> that also writes the pixels a filter produces beyond the source rect.</div>
     <dl>
         <dt>Project</dt><dd>Ruffle — Flash Player emulator (Rust + WebAssembly)</dd>
-        <dt>Branch</dt><dd><code>fix-bitmapdata-filter-expansion</code> (cut from upstream master, PR pending)</dd>
-        <dt>Commit</dt><dd><code>core/render: Implement BitmapData.generateFilterRect</code></dd>
-        <dt>Footprint</dt><dd>8 files, +241/−26 — <code>render/src/filters.rs</code>, <code>render/src/backend.rs</code>, <code>render/wgpu/src/backend.rs</code>, <code>core/src/avm2/globals/flash/display/BitmapData.as</code>, <code>core/src/avm2/globals/flash/display/bitmap_data.rs</code>, <code>core/src/avm2/globals/flash/display/display_object.rs</code>, <code>core/src/avm1/globals/bitmap_data.rs</code>, <code>core/src/bitmap/operations.rs</code></dd>
+        <dt>Branch</dt><dd><code>fix-bitmapdata-filter-expansion</code> (PR <a href="https://github.com/ruffle-rs/ruffle/pull/24136">#24136</a>, open)</dd>
+        <dt>Commit</dt><dd><code>render: Write filter output beyond the source rect in applyFilter</code></dd>
+        <dt>Footprint</dt><dd>9 files, +272/−17 — <code>render/src/filters.rs</code>, <code>render/src/backend.rs</code>, <code>render/wgpu/src/backend.rs</code>, <code>core/src/bitmap/operations.rs</code>, plus test images and one <code>test.toml</code></dd>
         <dt>Audience</dt><dd>Maintainers, reviewers, anyone chasing missing <code>BitmapData</code> filter output vs Flash Player</dd>
-        <dt>Scope</dt><dd><code>BitmapData.generateFilterRect</code> (AVM1 + AVM2) and the region <code>BitmapData.applyFilter</code> writes (wgpu backend). Display-object filters (<code>DisplayObject.filters</code>) are untouched — they already render into pre-expanded offscreen surfaces.</dd>
+        <dt>Scope</dt><dd>The region <code>BitmapData.applyFilter</code> writes (wgpu backend). <code>BitmapData.generateFilterRect</code> is implemented upstream and is described here only because the two work as a pair. Display-object filters (<code>DisplayObject.filters</code>) are untouched — they already render into pre-expanded offscreen surfaces.</dd>
     </dl>
 </header>
 
@@ -109,10 +109,10 @@
     Every default Flex tooltip renders in Ruffle without its drop shadow, and with a squarish bottom edge
     instead of the rounded one Flash Player shows. The shadow is not a display-object filter: Flex
     pre-renders it through <code>BitmapData.generateFilterRect</code> + <code>applyFilter</code> and copies
-    it in slices. <code>generateFilterRect</code> was a stub in Ruffle, so the slice thicknesses came out as
-    zero and the shadow silently vanished. This document explains the Flex mechanism, the two independent
-    gaps in Ruffle that both had to close, and how the fix keeps the two APIs mutually consistent by
-    construction.
+    it in slices. That takes two things: <code>generateFilterRect</code> must report how far the filter
+    reaches, and <code>applyFilter</code> must write that far. The first is now implemented upstream; the
+    second is what this branch adds. This document explains the Flex mechanism, the gap in
+    <code>applyFilter</code>, and how the fix works.
 </p>
 
 <nav class="toc" aria-label="Contents">
@@ -127,15 +127,15 @@
         </li>
         <li><a href="#gaps">3. The two gaps in Ruffle</a>
             <ol>
-                <li><a href="#gap1">3.1 generateFilterRect was a stub</a></li>
-                <li><a href="#gap2">3.2 applyFilter clipped its output to the source rect</a></li>
+                <li><a href="#gap1">3.1 generateFilterRect was a stub (fixed upstream)</a></li>
+                <li><a href="#gap2">3.2 applyFilter clips its output to the source rect</a></li>
                 <li><a href="#together">3.3 Why the halves only work together</a></li>
             </ol>
         </li>
         <li><a href="#fix">4. The fix</a>
             <ol>
-                <li><a href="#margins">4.1 One source of truth: <code>calculate_dest_margins</code></a></li>
-                <li><a href="#native">4.2 Native generateFilterRect (AVM2 + AVM1)</a></li>
+                <li><a href="#margins">4.1 The write margins: <code>calculate_dest_margins</code></a></li>
+                <li><a href="#native">4.2 Relation to the upstream generateFilterRect</a></li>
                 <li><a href="#padded">4.3 Padded filtering in the wgpu backend</a></li>
             </ol>
         </li>
@@ -156,11 +156,6 @@
     the bottom edge. Lose the shadow and both effects disappear together — silently, with no error and no
     visual artifact other than absence.
 </p>
-<p>
-    The only runtime trace was a stub warning in the console:
-    <code>flash.display.BitmapData.generateFilterRect is a stub</code>.
-</p>
-
 <!-- ============================================================ -->
 <h2 id="flex"><span class="n">2</span>How Flex draws a tooltip shadow</h2>
 
@@ -210,7 +205,7 @@ dropShadow.drawShadow(graphics, 3, 0, w - 6, h - 4);</code></pre>
 <figure>
 <svg viewBox="0 0 820 300" role="img" aria-labelledby="fig1t fig1d">
     <title id="fig1t">Figure 1 — shadow slice thicknesses derived from generateFilterRect</title>
-    <desc id="fig1d">Two panels. Left, Flash Player: the filter output rect is larger than the source rect, the differences become the edge thicknesses, and edge strips plus corners are sliced out of the shadow bitmap. Right, Ruffle before the fix: the output rect equals the source rect, all four thicknesses are zero, no strips exist, and nothing is drawn.</desc>
+    <desc id="fig1d">Two panels. Left, Flash Player: the filter output rect is larger than the source rect, the differences become the edge thicknesses, and edge strips plus corners are sliced out of the shadow bitmap. Right, Ruffle without this branch: the output rect is reported correctly, but applyFilter writes only the source-rect area, so the ring the strips are sliced from is never written.</desc>
     <!-- left panel: Flash -->
     <g>
         <text class="s-h" x="205" y="26" text-anchor="middle">Flash Player</text>
@@ -231,82 +226,80 @@ dropShadow.drawShadow(graphics, 3, 0, w - 6, h - 4);</code></pre>
         <text class="s-s" x="205" y="266" text-anchor="middle">thickness = inputRect edge − outputRect edge → 1px strips sliced per edge</text>
         <text class="s-s" x="205" y="282" text-anchor="middle">drawShadow() tiles strips + corners → shadow visible</text>
     </g>
-    <!-- right panel: Ruffle before -->
+    <!-- right panel: Ruffle without this branch -->
     <g>
-        <text class="s-h" x="615" y="26" text-anchor="middle">Ruffle (before)</text>
-        <!-- output rect == input rect -->
+        <text class="s-h" x="615" y="26" text-anchor="middle">Ruffle (without this branch)</text>
+        <!-- reported rect: never written outside the source area -->
+        <rect x="470" y="52" width="290" height="190" rx="10" fill="none" stroke="var(--warn)" stroke-width="1.6" stroke-dasharray="5 4"/>
         <rect x="515" y="90" width="200" height="105" rx="6" class="s-box"/>
-        <rect x="511" y="86" width="208" height="113" rx="8" fill="none" stroke="var(--warn)" stroke-width="1.6" stroke-dasharray="5 4"/>
-        <text class="s-t" x="615" y="137" text-anchor="middle">inputRect</text>
-        <text class="s-s s-mono" x="615" y="153" text-anchor="middle">outputRect = sourceRect.clone()</text>
-        <text class="s-s" x="615" y="222" text-anchor="middle">all four thicknesses = 0 → all strips null</text>
-        <text class="s-s" x="615" y="238" text-anchor="middle">every copy is guarded: if (leftShadow || topShadow) …</text>
-        <text class="s-s" x="615" y="254" text-anchor="middle">drawShadow() draws nothing — silently</text>
+        <text class="s-s" x="615" y="76" text-anchor="middle">outputRect — reported correctly</text>
+        <text class="s-t" x="615" y="147" text-anchor="middle">written by applyFilter</text>
+        <text class="s-s s-mono" x="615" y="163" text-anchor="middle">source-rect size only</text>
+        <text class="s-s" x="615" y="222" text-anchor="middle">ring never written: keeps the initial fill</text>
+        <text class="s-s" x="615" y="266" text-anchor="middle">the strips are sliced from the unwritten ring</text>
+        <text class="s-s" x="615" y="282" text-anchor="middle">→ no shadow in them</text>
     </g>
 </svg>
-<figcaption>Figure 1. The slice thicknesses exist only as the difference between
-<code>generateFilterRect</code>'s output and its input. A stub that returns the input verbatim
-zeroes every thickness and disables the whole mechanism.</figcaption>
+<figcaption>Figure 1 (schematic). The slice thicknesses are the difference between
+<code>generateFilterRect</code>'s output and its input; the slices' content is whatever
+<code>applyFilter</code> wrote in that ring.</figcaption>
 </figure>
 
 <!-- ============================================================ -->
 <h2 id="gaps"><span class="n">3</span>The two gaps in Ruffle</h2>
 
-<h3 id="gap1">3.1 generateFilterRect was a stub</h3>
+<h3 id="gap1">3.1 generateFilterRect was a stub (fixed upstream)</h3>
 <p>
-    In AVM2 the method lived in ActionScript (<code>BitmapData.as</code>) and returned
-    <code>sourceRect.clone()</code> after logging a stub warning, with one special case already handled
-    (Flash reports the entire bitmap for a <code>ShaderFilter</code>). In AVM1 it was an
-    <code>avm1_stub!</code> returning <code>undefined</code>. Either way: no expansion, thicknesses zero,
-    shadow gone — see Figure&nbsp;1.
+    The method used to return the source rect unchanged in AVM2 and <code>undefined</code> in AVM1, so every
+    thickness was zero and Flex drew no shadow at all. Upstream commit <code>1c2541c8f</code>
+    (<code>core: Implement BitmapData.generateFilterRect</code>) implements it for all filters in both AVMs,
+    tested against Flash Player. Earlier versions of this branch carried their own implementation; it was
+    dropped when the branch was rebased onto that commit.
 </p>
 
-<h3 id="gap2">3.2 applyFilter clipped its output to the source rect</h3>
+<h3 id="gap2">3.2 applyFilter clips its output to the source rect</h3>
 <p>
-    Independently, the wgpu backend rendered every <code>applyFilter</code> into an intermediate texture
+    Without this branch, the wgpu backend renders every <code>applyFilter</code> into an intermediate texture
     <em>the size of the source rect</em> (each filter's target is created at <code>source.size</code>) and
-    copied that to the destination at <code>destPoint</code>. Pixels a filter produces <em>beyond</em> the
-    source rect — blur margins on all sides, the drop shadow's distance offset — were never rendered at all.
-    A pre-existing <code>FIXME</code> in <code>core/src/bitmap/operations.rs</code> acknowledged exactly
+    copies that to the destination at <code>destPoint</code>. Pixels a filter produces <em>beyond</em> the
+    source rect — blur margins on all sides, the drop shadow's distance offset — are never written.
+    A <code>FIXME</code> in <code>core/src/bitmap/operations.rs</code> acknowledges exactly
     this.
 </p>
 <p>
     Flash's semantics are different: <code>destPoint</code> is where the top-left corner of the source rect
-    lands in the destination, and the filtered output is written <em>around</em> it, covering the full
-    <code>generateFilterRect</code> region. <code>RectangularDropShadow</code> depends on this: it slices
+    lands in the destination, and the filtered output is also written <em>around</em> it. <code>RectangularDropShadow</code> depends on this: it slices
     its strips precisely from those beyond-the-source pixels.
 </p>
 
 <h3 id="together">3.3 Why the halves only work together</h3>
 <div class="note">
     <span class="lbl">Hazard</span>
-    Fixing <code>generateFilterRect</code> alone would have made things <em>worse</em>. The shadow bitmap is
-    allocated at the expanded size with the <code>BitmapData</code> default fill — opaque white. If
-    <code>applyFilter</code> then only writes the source-rect region in its middle, the perimeter — exactly
-    the region the strips are sliced from — keeps its initial fill, and the tooltip gets tiled with
-    <strong>opaque white bars</strong> instead of no shadow. The report and the write must expand by the
-    same amount, in the same release.
+    <code>generateFilterRect</code> without a matching <code>applyFilter</code> is not enough. The shadow
+    bitmap is allocated at the expanded size with the <code>BitmapData</code> default fill — opaque white. If
+    <code>applyFilter</code> then writes only the source-rect region, the perimeter — exactly the region the
+    strips are sliced from — keeps that fill, so the strips carry <strong>opaque white</strong> instead of
+    shadow. Every pixel the report covers has to be written.
 </div>
 
 <!-- ============================================================ -->
 <h2 id="fix"><span class="n">4</span>The fix</h2>
 
-<h3 id="margins">4.1 One source of truth: <code>calculate_dest_margins</code></h3>
+<h3 id="margins">4.1 The write margins: <code>calculate_dest_margins</code></h3>
 <p>
     Ruffle already had a filter-expansion estimate — <code>Filter::calculate_dest_rect</code>, used to size
     the offscreen surfaces of display-object filters — but it is deliberately generous (its blur pass
     scaling is documented as "very approximate to Flash"). That is harmless for an offscreen size and wrong
     for <code>applyFilter</code>, where the margins define exactly which destination pixels get
-    <em>replaced</em>. The fix adds a separate, exact method and makes <em>both</em> halves of the API
-    consume it:
+    <em>replaced</em>. The fix adds a separate method for the write reach:
 </p>
 <pre><code>/// How far a filter's output extends beyond the source image
 /// on each edge, in pixels.
 pub struct FilterMargins { pub left: u32, pub top: u32, pub right: u32, pub bottom: u32 }
 
 impl Filter {
-    /// `BitmapData.generateFilterRect` reports this expansion and
-    /// `BitmapData.applyFilter` writes it, so both must use this method.
+    /// Calculates how far beyond the source rect `BitmapData.applyFilter`
+    /// writes this filter's output, in whole pixels.
     pub fn calculate_dest_margins(&self) -> FilterMargins { … }
 }</code></pre>
 <p>
@@ -314,28 +307,46 @@ impl Filter {
     strength <code>b</code> with <code>q</code> passes reaches <code>ceil((b&nbsp;−&nbsp;1)&nbsp;·&nbsp;q&nbsp;/&nbsp;2)</code>
     pixels per side (blur&nbsp;4 quality&nbsp;1 writes exactly 2 pixels beyond the source rect); a drop
     shadow adds its distance offset, ceiled, on the side it points towards (inner shadows and inner glows
-    don't expand at all); a bevel adds the offset on both sides. <code>calculate_dest_rect</code> and the
-    display-object pipeline are untouched. Consistency between "what we report" and "what we write" is
-    structural rather than a convention to maintain.
+    don't expand at all); a bevel adds the offset on both sides. All other
+    filters get no margins. <code>calculate_dest_rect</code> and the display-object pipeline are untouched.
 </p>
 
-<h3 id="native">4.2 Native generateFilterRect (AVM2 + AVM1)</h3>
+<h3 id="native">4.2 Relation to the upstream generateFilterRect</h3>
 <p>
-    The AVM2 method became a <code>native function</code>; the Rust side
-    (<code>generate_filter_rect</code> in <code>bitmap_data.rs</code>) converts the filter with the same
-    <code>Filter::from_avm2_object</code> that <code>applyFilter</code> already uses, floors/ceils the source
-    rect to whole pixels with the same rules as <code>applyFilter</code>'s
-    <code>source_point</code>/<code>source_size</code>, applies the margins, and builds the result via the
-    (previously private, now <code>pub</code>) <code>new_rectangle</code> helper. The ShaderFilter special
-    case — Flash reports the whole bitmap, ignoring <code>sourceRect</code> — moved from ActionScript into
-    the native method unchanged. The AVM1 stub got the same implementation on top of the same helper,
-    returning a <code>flash.geom.Rectangle</code> through the AVM1 constructor.
+    Upstream computes the reported area on its own, in <code>generate_filter_rect</code>
+    (<code>core/src/bitmap/operations.rs</code>), with its own private margins type. It does not use
+    <code>calculate_dest_margins</code>, and the two round differently. Blur reach per side, in pixels, from
+    the two formulas:
+</p>
+<table>
+    <thead><tr><th>Blur, quality</th><th>Reported, blur filter</th><th>Reported, glow / shadow / bevel</th><th>Written by <code>applyFilter</code></th></tr></thead>
+    <tbody>
+        <tr><td>4, q1 (Flex default shadow)</td><td>2</td><td>2</td><td>2</td></tr>
+        <tr><td>8, q1</td><td>4</td><td>4</td><td>4</td></tr>
+        <tr><td>5, q1</td><td>3</td><td>3</td><td>2</td></tr>
+        <tr><td>6, q1</td><td>3</td><td>4</td><td>3</td></tr>
+        <tr><td>10, q1</td><td>5</td><td>6</td><td>5</td></tr>
+        <tr><td>4, q2</td><td>4</td><td>5</td><td>3</td></tr>
+        <tr><td>8, q2</td><td>9</td><td>9</td><td>7</td></tr>
+    </tbody>
+</table>
+<p>
+    The distance offset differs too: upstream rounds it down and shrinks the margin on the side the shadow
+    moves away from, while <code>calculate_dest_margins</code> rounds it up and leaves the opposite side at
+    the full blur reach.
 </p>
 <p>
-    For the tooltip's filter (blur 4×4 at quality 1, distance 3 at 90°) the margins come out as 2px on
-    left/right/top and 5px on the bottom — the blur reach on every side, plus the distance offset only on
-    the side the shadow moves towards.
+    For the tooltip's filter (blur 4×4 at quality 1, distance 3 at 90°) upstream reports 2px left and right,
+    0 on top and 5px on the bottom; <code>applyFilter</code> writes 2, 2, 2 and 5. Every reported pixel is
+    written, and the extra top rows fall outside the shadow bitmap and are clipped.
 </p>
+<div class="note">
+    <span class="lbl">Known limitation</span>
+    Where the report is larger than the write (up to 2px per side in the combinations checked: blur 2–10,
+    quality 1–3), content that sizes a bitmap with <code>generateFilterRect</code> and fills it with
+    <code>applyFilter</code> keeps an unwritten outer edge. Aligning the write margins with the upstream
+    formulas would close this, and would need the blur test images regenerated.
+</div>
 
 <h3 id="padded">4.3 Padded filtering in the wgpu backend</h3>
 <p>
@@ -412,10 +423,11 @@ destination is shifted by the margins, so the source's top-left corner still map
 <!-- ============================================================ -->
 <h2 id="fidelity"><span class="n">5</span>Fidelity and behavior notes</h2>
 <ul>
-    <li><strong>Margins are Flash-exact, measured from goldens.</strong> The blur write reach
-        <code>ceil((b−1)·q/2)</code> was validated pixel-by-pixel against Flash Player captures: the
+    <li><strong>The blur margin is measured from a Flash golden.</strong> The write reach
+        <code>ceil((b−1)·q/2)</code> was checked pixel-by-pixel on a Flash Player capture at blur 4, quality 1: the
         <code>bitmapdata_filter_sourcerect</code> test — previously allowed 1700 outliers with a "way off
-        here compared to FP" comment — now passes with <em>zero</em> outliers (max channel difference 2).
+        here compared to FP" comment — matched with <em>zero</em> outliers (max channel difference 2). Other blur sizes
+        and qualities follow the formula and differ from what upstream reports (§4.2).
         The generous <code>calculate_dest_rect</code> stays in place for display-object filter bounds,
         where over-estimation is harmless.</li>
     <li><strong>Bitmap-edge semantics changed, matching Flash.</strong> The old code sampled the source via
@@ -431,13 +443,14 @@ destination is shifted by the margins, so the source's top-left corner still map
         CPU fallback path from zero-sized regions) and its FIXME comment narrowed to this remaining case.</li>
     <li><strong>Unsupported-filter fallback unchanged.</strong> Filters the backend rejects
         (<code>is_filter_supported</code> false, e.g. gradient glow) never reach the padding code — core
-        still degrades them to a plain copy.</li>
+        still degrades them to a plain copy of the source rect, although <code>generateFilterRect</code>
+        reports their expansion.</li>
 </ul>
 
 <!-- ============================================================ -->
 <h2 id="impact"><span class="n">6</span>Impact and coverage</h2>
 <p>
-    In the Flex framework the mechanism this restores is used by:
+    In the Flex framework, the mechanism this completes is used by:
 </p>
 <ul>
     <li><code>mx.skins.halo.ToolTipBorder</code> — every default tooltip, under both Halo and Spark themes
@@ -446,14 +459,17 @@ destination is shifted by the margins, so the source's top-left corner still map
         preloader panel shadow.</li>
 </ul>
 <p>
-    Beyond Flex, any AVM1/AVM2 content that calls <code>generateFilterRect</code> (previously getting a
-    useless echo of its input) or relies on <code>applyFilter</code> writing blur margins or shadow offsets
-    outside the source rect now gets Flash-compatible behavior. Display-object filters are unaffected: that
-    pipeline already expanded its offscreen surfaces via the same <code>calculate_dest_rect</code>.
+    Beyond Flex, any AVM1/AVM2 content that relies on <code>applyFilter</code> writing blur margins or shadow
+    offsets outside the source rect gets behavior closer to Flash. Display-object filters are unaffected: that
+    pipeline already expands its offscreen surfaces via <code>calculate_dest_rect</code>.
 </p>
 
 <!-- ============================================================ -->
 <h2 id="testing"><span class="n">7</span>Testing</h2>
+<p>
+    The results below were obtained before the branch was rebased onto the upstream
+    <code>generateFilterRect</code>; the test suite has yet to be re-run on the rebased branch.
+</p>
 <p>
     The first iteration of this branch (margins derived from the approximate
     <code>calculate_dest_rect</code>, transparent-only padding) failed six CI tests. The failures were
@@ -466,27 +482,26 @@ destination is shifted by the margins, so the source's top-left corner still map
     bitmap, where edge replication would stay saturated).
 </p>
 <ul>
-    <li><strong><code>avm2/bitmapdata_filter_sourcerect</code></strong> (true Flash golden): passes with
+    <li><strong><code>avm2/bitmapdata_filter_sourcerect</code></strong> (true Flash golden): passed with
         0&nbsp;outliers, max channel difference 2 — down from the 1700-outlier allowance the old behavior
-        needed ("FIXME We're way off here compared to FP").</li>
+        needed ("FIXME We're way off here compared to FP"). The allowance in its <code>test.toml</code> has not
+        been tightened.</li>
     <li><strong><code>bitmapdata_applyfilter_destpoint</code> / <code>_colormatrix</code></strong>
-        (AVM1 + AVM2): pass unchanged.</li>
+        (AVM1 + AVM2): passed unchanged.</li>
     <li><strong><code>avm2/bitmapdata_applyfilter_destpoint_edges</code></strong>: still
         <code>known_failure</code> (it includes an unsupported <code>ConvolutionFilter</code>); its
         Ruffle-canonical <code>output.ruffle.png</code> was regenerated for the new, closer-to-Flash
-        output.</li>
+        output, and its tolerance raised from 1 to 2 for differences between GPUs.</li>
     <li><strong>Regenerated Ruffle-canonical goldens</strong>: <code>bitmapdata_applyfilter_blur</code>,
-        <code>visual/filters/blur_quality</code>, <code>visual/filters/blur_fractional</code>,
-        <code>away3d_advanced_shallow_water_demo</code>. Their previous <code>output.expected.png</code>
+        <code>visual/filters/blur_quality</code>, <code>visual/filters/blur_fractional</code>. Their previous <code>output.expected.png</code>
         files encoded the old no-expansion / edge-replication behavior: their git history shows they were
         regenerated for unrelated Ruffle rendering changes (e.g. device-font spacing) — a Flash capture
         would never change for those.</li>
-    <li><strong>gnash <code>BitmapData-v8</code></strong> (AVM1): only asserts the method exists — no
-        output changes.</li>
-    <li><strong>Build checks</strong>: <code>cargo check</code>, clippy and <code>cargo fmt</code> clean on
-        the touched crates.</li>
-    <li><strong>Visual verification</strong> (Flex app under the Electron shell): tooltip shadow and rounded
-        bottom edge restored; watch for regressions around other <code>applyFilter</code> call sites, since
+    <li><strong><code>away3d_advanced_shallow_water_demo</code></strong>: upstream regenerated this image
+        together with its <code>generateFilterRect</code>, and the branch keeps the upstream version. It may
+        need regenerating again for the wider <code>applyFilter</code> output.</li>
+    <li><strong>Visual verification</strong> (Flex app under the Electron shell, before the rebase): tooltip
+        shadow and rounded bottom edge restored; watch for regressions around other <code>applyFilter</code> call sites, since
         they now legitimately write a larger region (§5).</li>
 </ul>
 
